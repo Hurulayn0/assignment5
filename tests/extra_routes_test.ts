@@ -32,6 +32,9 @@ Deno.test("registration rolls back when the welcome task insert fails", async ()
     body: JSON.stringify({ email: "rollback@example.com", password: "rollback123" }),
   });
   strictEqual(response.status, 500);
+  const error = await response.json();
+  strictEqual(error.error, "internal server error");
+  strictEqual(error.requestId, response.headers.get("x-request-id"));
   strictEqual((await app.database.db.query.users.findMany()).length, 0);
 });
 Deno.test("deletion hides a task until its owner restores it", async () => {

@@ -1,3 +1,4 @@
+-- Huriye Kayadelen, 2200005795
 CREATE TABLE IF NOT EXISTS `sessions` (
 	`token` text PRIMARY KEY NOT NULL,
 	`user_id` integer NOT NULL,

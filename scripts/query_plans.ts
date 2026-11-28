@@ -1,8 +1,10 @@
 // Huriye Kayadelen, 2200005795
 import { createDb, migrate } from "../src/db.ts";
 import { taskSummary } from "../src/summary.ts";
+import * as schema from "../src/schema.ts";
 import { tasks, taskStatuses, users } from "../src/schema.ts";
 import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/libsql";
 const database = createDb("file::memory:");
 try {
   await migrate(database);
@@ -44,21 +46,34 @@ try {
       "ms per query",
     );
   }
-  const ids = await db.select({ id: tasks.id }).from(tasks).where(eq(tasks.userId, 2));
+  const queryCounts = new Map<string, number>();
+  const measured = drizzle(client, {
+    schema,
+    logger: {
+      logQuery(sql) {
+        queryCounts.set(sql, (queryCounts.get(sql) ?? 0) + 1);
+      },
+    },
+  });
+  const report = (label: string, counts: Record<string, number>) => {
+    const total = [...queryCounts.values()].reduce((sum, count) => sum + count, 0);
+    console.log(label, total, "queries; totals", JSON.stringify(counts));
+    for (const [sql, count] of queryCounts) console.log(`${count} × ${sql}`);
+    queryCounts.clear();
+  };
+
+  const ids = await measured.select({ id: tasks.id }).from(tasks).where(
+    eq(tasks.userId, 2),
+  );
   const totals = { todo: 0, "in-progress": 0, done: 0 };
   for (const { id } of ids) {
-    const [row] = await db.select({ status: tasks.status }).from(tasks).where(
+    const [row] = await measured.select({ status: tasks.status }).from(tasks).where(
       eq(tasks.id, id),
     );
     totals[row.status]++;
   }
-  console.log("Naive:", 1 + ids.length, "queries; totals", JSON.stringify(totals));
-  console.log(
-    "GROUP BY:",
-    1,
-    "query; totals",
-    JSON.stringify(await taskSummary(database, 2)),
-  );
+  report("Naive:", totals);
+  report("GROUP BY:", await taskSummary({ client, db: measured }, 2));
 } finally {
   database.client.close();
 }

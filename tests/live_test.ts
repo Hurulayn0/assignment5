@@ -26,8 +26,6 @@ Deno.test("two owner clients see the same live change; another owner sees none",
     const left = await connect(token),
       right = await connect(token),
       other = await connect(await createSession(app.database, second.id));
-    let otherEvents = 0;
-    other.onmessage = () => otherEvents++;
     const observe = (socket: WebSocket) =>
       new Promise<unknown>((resolve, reject) => {
         const timeout = setTimeout(() => reject(Error("missing owner event")), 3000);
@@ -36,15 +34,50 @@ Deno.test("two owner clients see the same live change; another owner sees none",
           resolve(JSON.parse(e.data));
         };
       });
-    const events = Promise.all([observe(left), observe(right)]);
-    const response = await app.request("/api/tasks", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + token },
-      body: JSON.stringify({ title: "Live check" }),
-    });
+    const otherEvents: unknown[] = [];
+    const ownEvent = observe(other);
+    other.addEventListener("message", (e) => otherEvents.push(JSON.parse(e.data)));
+    const request = (bearer: string, method: string, path: string, title?: string) =>
+      app.request(path, {
+        method,
+        headers: {
+          Authorization: "Bearer " + bearer,
+          "Content-Type": "application/json",
+        },
+        body: title ? JSON.stringify({ title }) : undefined,
+      });
+    const list = "/api/tasks";
+    let path = list;
+    let taskId: number | undefined;
+    for (
+      const [method, type, status, title] of [
+        ["POST", "created", 201, "Live check"],
+        ["PUT", "updated", 200, "Updated live"],
+        ["DELETE", "deleted", 200, undefined],
+      ] as const
+    ) {
+      const events = Promise.all([observe(left), observe(right)]);
+      const response = await request(token, method, path, title);
+      strictEqual(response.status, status);
+      const body = await response.json();
+      if (method === "POST") {
+        taskId = body.id;
+        path = `${list}/${taskId}`;
+      }
+      const expected = { type, task: method === "DELETE" ? { id: taskId } : body };
+      deepStrictEqual(await events, [expected, expected]);
+    }
+
+    const response = await request(
+      await createSession(app.database, second.id),
+      "POST",
+      list,
+      "Other user's own event",
+    );
+    strictEqual(response.status, 201);
     const expected = { type: "created", task: await response.json() };
-    deepStrictEqual(await events, [expected, expected]);
-    strictEqual(otherEvents, 0);
+    deepStrictEqual(await ownEvent, expected);
+    deepStrictEqual(otherEvents, [expected]);
   } finally {
     await Promise.all(sockets.map((socket) =>
       new Promise<void>((resolve) => {

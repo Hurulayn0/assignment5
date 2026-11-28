@@ -38,7 +38,8 @@ The server defaults to port 8000 and the database file `tasks.db`. Override `POR
 
 Commands below use a POSIX shell. Start with an empty database, set BASE to the running
 API and set TOKEN to the login response's token. The upload uses a small local PNG named
-sample.png. Download and documentation checks print the HTTP status.
+sample.png. Download and documentation checks print the HTTP status. Run
+`deno run -A scripts/http_demo.ts` to generate a fresh transcript on a temporary database.
 
 ```sh
 BASE=http://localhost:8000
@@ -155,9 +156,11 @@ preserves existing tasks with a null estimate.
 ## Bonus 1: Migrations with Drizzle Kit
 
 Run `deno task db:migrate` from the project root. Startup also applies pending migrations.
-The original schema, task lifecycle changes and estimate column have separate SQL files
-and schema snapshots in drizzle/. For a new schema change, edit src/schema.ts, run
-`deno task db:generate`, review the SQL and commit it with its snapshot.
+The second migration adds the task lifecycle fields, account roles, login counters and the
+owner/status index. It also sets a completion timestamp for existing done tasks. For the
+estimate feature, I added a nullable integer to `src/schema.ts` and generated
+`0002_task_estimates.sql`. Its `ALTER TABLE` preserves old tasks and leaves their
+estimates unset. Each change has its own snapshot in `drizzle/meta/`.
 
 ## Bonus 2: Soft delete, restore and a transaction
 
@@ -168,26 +171,28 @@ committed.
 
 ## Bonus 3: Joins and the N+1 problem
 
-Run `deno run -A scripts/query_plans.ts`. For one owner with 1,000 tasks, fetching IDs and
-looking up each status issued 1,001 queries. Grouping by status issued one query and
-returned the same counts (334 todo, 333 in-progress, 333 done). The API also excludes
-deleted tasks and returns zero for absent groups.
-
-The benchmark's SQL shapes are shown below. The second statement runs once for each ID.
-The last statement is the production aggregation.
+Run `deno run -A scripts/query_plans.ts`. The Drizzle logger recorded 1,001 queries for
+the naive version and one for the grouped version. Both returned 334 todo, 333 in-progress
+and 333 done. The naive version adds a query for every task. SQLite's `GROUP BY` returns
+all counts in one query even as the task list grows. The API excludes deleted tasks and
+returns zero for absent groups.
 
 ```sql
-SELECT id FROM tasks WHERE user_id = ?;
-SELECT status FROM tasks WHERE id = ?;
-SELECT status, COUNT(*) FROM tasks WHERE user_id = ? AND deleted_at IS NULL GROUP BY status;
+-- Once in the naive version
+select "id" from "tasks" where "tasks"."user_id" = ?
+-- 1,000 times in the naive version
+select "status" from "tasks" where "tasks"."id" = ?
+-- Once in the grouped version
+select "status", count(*) from "tasks" where ("tasks"."user_id" = ? and "tasks"."deleted_at" is null) group by "tasks"."status"
 ```
 
 ## Bonus 4: Indexes and EXPLAIN
 
 The same script measures twenty reads on 20,000 tasks across twenty owners. Before
-indexing, SQLite reported SCAN tasks (5.160 ms per read). After indexing, it reported
-SEARCH tasks USING INDEX idx_tasks_user_status (user_id=? AND status=?) (3.198 ms per
-read). Timings vary by machine.
+indexing, SQLite reported `SCAN tasks` (8.545 ms per read). After indexing, it reported
+`SEARCH tasks USING INDEX idx_tasks_user_status (user_id=? AND status=?)` (6.546 ms per
+read). Timings vary by machine. The index uses disk space and SQLite updates it whenever a
+write changes the indexed keys.
 
 ## Bonus 5: Seed data
 
@@ -196,20 +201,13 @@ reviewer@example.com using the local demo password `demo-only-123`. Each account
 tasks. A transaction skips task creation for an account that already has tasks. The seed
 refuses production before opening the database.
 
-## Bonus 15: Rate limit on login
-
-Five failed logins for one normalized email start a one-minute lockout measured from the
-first failure. A sixth request receives 429 and Retry-After in seconds, including when the
-password is correct. Successful login clears the counter. Instances sharing the same
-database share the counters. Separate databases and attempts distributed over many email
-addresses need separate controls.
-
 ## Bonus 6: A connection pool (Postgres or SQLite)
 
 Option B uses three local SQLite connections. WAL lets readers proceed alongside a writer.
 Each connection waits up to five seconds for a busy database. A FIFO queue serves callers
 when all connections are busy. A finally block releases the slot even when the handler
-throws. The concurrency test schedules twenty jobs.
+throws. The test writes through three clients on the same file. It reaches three
+simultaneous jobs, and all twenty writes are visible from one connection afterward.
 
 Three slots allow overlapping reads while bounding open file handles. SQLite serializes
 writers even with WAL, so adding more slots offers limited gains for write-heavy traffic.
@@ -229,13 +227,17 @@ expiry unless a separate revocation mechanism is added.
 ## Bonus 8: OpenAPI and a docs page
 
 Open /docs for Swagger UI or /openapi.json for its machine-readable contract. The registry
-reuses the task input schema. The documentation test checks paths, security and validation
-constraints.
+reuses the Zod schemas used by the handlers. Register and execute `POST /auth/login` in
+Swagger UI, copy the token, enter it with **Authorize**, then execute `GET /api/tasks`. A
+local browser run returned 201 for registration, 200 for login and 200 for the protected
+list with the token entered in Swagger UI. The documentation test checks paths, security
+and error responses.
 
 ## Bonus 9: Roles (RBAC)
 
 New registrations receive the user role. An administrator can promote an existing account
-directly in the database. GET /api/admin/users checks its caller's stored role. The curl
+directly in the database. The curl demonstration script promotes its disposable test
+account by email. GET /api/admin/users checks the caller's current stored role. The
 transcript shows 403 before promotion and 200 afterward.
 
 A missing or invalid credential receives 401. A user with a valid credential and
@@ -244,7 +246,9 @@ insufficient privileges receives 403.
 ## Bonus 10: Logging and request ids
 
 A request emits one JSON line. Route templates omit query values. The x-request-id
-response header lets a client correlate a failure with server logs.
+response header lets a client correlate a failure with server logs. The test captures the
+logs from a login and WebSocket handshake, matches their IDs to the response headers and
+checks that neither the submitted password nor the query token appears.
 
 ```json
 {
@@ -266,16 +270,18 @@ secrets separately.
 ## Bonus 12: File upload
 
 Send a PNG or JPEG in the multipart file field to a task's attachment endpoint. The limit
-is 1 MiB. The server generates a storage name and checks ownership on upload and download.
-The tests cover missing, oversized and unsupported files, a successful round trip and
-cross-user access.
+is 1 MB (1,000,000 bytes). The server checks the declared type and file signature,
+generates a storage name and checks ownership on upload and download. The tests cover
+missing, oversized and unsupported files, a successful round trip and cross-user access.
 
 ## Bonus 13: WebSocket live updates
 
 Open the starter UI in two tabs signed in as the same user. Editing a task in one tab
-causes the second tab to fetch the updated list. An unrelated user receives no event. The
-socket test exercises real connections and the HTTP transcript includes the rejected login
-token.
+causes the second tab to fetch the updated list. In a local browser run, the second tab
+showed the new task, then its in-progress status, and removed it after deletion. A third
+tab signed in as a different user never showed the task. The socket test also checks
+delivery to both owner connections and isolation from the third connection. The HTTP
+transcript shows 401 for an invalid token.
 
 ## Bonus 14: A background job with Deno.cron
 
@@ -286,6 +292,14 @@ scripts/cron_demo.ts. Observed scheduler output:
 ```json
 { "job": "purge", "removed": 1 }
 ```
+
+## Bonus 15: Rate limit on login
+
+Five failures for one normalized email within a minute cause the sixth request to receive
+429 and Retry-After in seconds, including when the password is correct. The window starts
+with the first failure. Successful login clears the counter. Instances sharing the same
+database share the counters. Separate databases and attempts distributed over many email
+addresses need separate controls.
 
 ## Bonus 16: A cache with Deno KV
 
@@ -298,7 +312,22 @@ isolation.
 
 Run `bash scripts/docker_smoke.sh` to build the image and register an account in a
 disposable container. The script recreates the container using the original volume and
-repeats the curl request. GitHub's Linux runner recorded:
+repeats the curl request. The equivalent commands use a fresh named volume:
+
+```sh
+docker build -t assignment5-api .
+docker volume create assignment5-demo-data
+docker run -d --name assignment5-demo -p 127.0.0.1:8000:8000 -v assignment5-demo-data:/data assignment5-api
+# Wait until curl -fsS http://localhost:8000/readyz succeeds.
+curl -sS -w '\n%{http_code}\n' http://localhost:8000/auth/register -H 'Content-Type: application/json' --data '{"email":"docker@example.com","password":"container-demo-123"}'
+docker rm -f assignment5-demo
+docker run -d --name assignment5-demo -p 127.0.0.1:8000:8000 -v assignment5-demo-data:/data assignment5-api
+# Wait for /readyz, then repeat the same curl command.
+docker rm -f assignment5-demo
+docker volume rm assignment5-demo-data
+```
+
+GitHub's Linux runner recorded the following output:
 
 ```text
 {"ready":true}{"id":1,"email":"docker@example.com"}
@@ -308,10 +337,14 @@ repeats the curl request. GitHub's Linux runner recorded:
 Image size (bytes): 97044294
 ```
 
+A local Docker Desktop run also returned 201 followed by 409. Both containers used UID
+1993, and the local image inspection reported 379133983 bytes.
+
 The process runs as deno. Network permission serves HTTP, read permission loads migration
 files and runtime libraries, write permission is restricted to /data, environment
 permission loads configuration, and FFI and system permissions support the native SQLite
-driver.
+driver. The image only copies the API, migrations and dependency files. Keeping the UI and
+test fixtures out of the image reduces its size.
 
 ## Bonus 18: Continuous integration
 

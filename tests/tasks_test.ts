@@ -1,40 +1,9 @@
 // Huriye Kayadelen, 2200005795
 import { deepStrictEqual, ok } from "node:assert";
-import { freshApp } from "./helpers.ts";
+import { createTask, freshApp, signIn } from "./helpers.ts";
 
 const route = "/api/tasks";
 const notFound = { error: "not found", issues: [] };
-
-async function signIn(app: Awaited<ReturnType<typeof freshApp>>, email: string) {
-  const options = {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password: "tasks-test-123" }),
-  };
-  const registered = await app.request("/auth/register", options);
-  deepStrictEqual(registered.status, 201);
-  const user = await registered.json();
-  const login = await app.request("/auth/login", options);
-  deepStrictEqual(login.status, 200);
-  const { token } = await login.json();
-  ok(typeof token === "string" && token.length > 0);
-  return {
-    id: user.id,
-    request(path: string, method = "GET", body?: unknown) {
-      return app.request(path, {
-        method,
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: body === undefined ? undefined : JSON.stringify(body),
-      });
-    },
-  };
-}
-
-async function createTask(user: Awaited<ReturnType<typeof signIn>>, body: unknown) {
-  const response = await user.request(route, "POST", body);
-  deepStrictEqual(response.status, 201);
-  return await response.json();
-}
 
 Deno.test("a user creates, reads, updates and deletes a task", async () => {
   using app = await freshApp();
@@ -208,8 +177,10 @@ Deno.test("list rejects invalid, repeated and unknown query parameters", async (
   }
   const unsupported = await owner.request(route + "/1?status=todo");
   deepStrictEqual(unsupported.status, 400);
+  deepStrictEqual((await unsupported.json()).error, "validation failed");
   const health = await app.request("/health?unexpected=1");
   deepStrictEqual(health.status, 400);
+  deepStrictEqual((await health.json()).error, "validation failed");
 });
 
 Deno.test("an invalid task identifier returns the same 404 as a missing task", async () => {

@@ -1,35 +1,51 @@
 // Huriye Kayadelen, 2200005795
 import { and, eq, isNull } from "drizzle-orm";
-import type { Hono } from "hono";
+import type { Handler } from "hono";
 import type { Env } from "./auth.ts";
 import type { Db } from "./db.ts";
 import { tasks } from "./schema.ts";
-export function attachmentRoutes(app: Hono<Env>, { db }: Db, folder: string) {
-  const own = (id: string, userId: number) =>
-    and(
-      eq(tasks.id, /^\d+$/.test(id) ? Number(id) : -1),
+import { z } from "zod";
+import { fileField, positiveInteger } from "./validation.ts";
+
+const signatures = {
+  "image/png": [137, 80, 78, 71, 13, 10, 26, 10],
+  "image/jpeg": [255, 216, 255],
+};
+const type = z.enum(["image/png", "image/jpeg"]);
+export function attachmentHandlers({ db }: Db, folder: string) {
+  const own = (id: string, userId: number) => {
+    const parsed = positiveInteger.safeParse(id);
+    return and(
+      eq(tasks.id, parsed.success ? parsed.data : -1),
       eq(tasks.userId, userId),
       isNull(tasks.deletedAt),
     );
-  app.post("/api/tasks/:id/attachment", async (c) => {
+  };
+  const upload: Handler<Env, "/api/tasks/:id/attachment"> = async (c) => {
     const filter = own(c.req.param("id"), c.get("userId"));
     const task = await db.query.tasks.findFirst({ where: filter });
     if (!task) return c.json({ error: "not found", issues: [] }, 404);
     const fields = await c.req.parseBody().catch(() => ({ file: undefined }));
-    const file = fields.file;
-    if (!(file instanceof File)) {
+    const parsedFile = fileField.safeParse(fields.file);
+    if (!parsedFile.success) {
       return c.json({ error: "file required", issues: [] }, 400);
     }
-    if (file.size > 1000000) return c.json({ error: "file too large", issues: [] }, 413);
-    if (!["image/png", "image/jpeg"].includes(file.type)) {
+    const file = parsedFile.data;
+    if (file.size > 1_000_000) {
+      return c.json({ error: "file too large", issues: [] }, 413);
+    }
+    const mime = type.safeParse(file.type);
+    if (!mime.success) {
       return c.json({ error: "unsupported image type", issues: [] }, 415);
     }
-    const name = crypto.randomUUID() + (file.type === "image/png" ? ".png" : ".jpg");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (!signatures[mime.data].every((byte, i) => bytes[i] === byte)) {
+      return c.json({ error: "unsupported image type", issues: [] }, 415);
+    }
+    const name = crypto.randomUUID() + (mime.data === "image/png" ? ".png" : ".jpg");
     const path = folder + "/" + name;
     await Deno.mkdir(folder, { recursive: true });
-    await Deno.writeFile(path, new Uint8Array(await file.arrayBuffer()), {
-      createNew: true,
-    });
+    await Deno.writeFile(path, bytes, { createNew: true });
     try {
       const [changed] = await db.update(tasks).set({ attachment: name })
         .where(
@@ -52,8 +68,8 @@ export function attachmentRoutes(app: Hono<Env>, { db }: Db, folder: string) {
       await Deno.remove(folder + "/" + task.attachment).catch(() => {});
     }
     return c.json({ ok: true });
-  });
-  app.get("/api/tasks/:id/attachment", async (c) => {
+  };
+  const download: Handler<Env, "/api/tasks/:id/attachment"> = async (c) => {
     const task = await db.query.tasks.findFirst({
       where: own(c.req.param("id"), c.get("userId")),
     });
@@ -66,5 +82,6 @@ export function attachmentRoutes(app: Hono<Env>, { db }: Db, folder: string) {
         "Cache-Control": "private, no-store",
       },
     });
-  });
+  };
+  return { upload, download };
 }

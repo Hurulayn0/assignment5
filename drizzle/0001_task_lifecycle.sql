@@ -1,3 +1,4 @@
+-- Huriye Kayadelen, 2200005795
 CREATE TABLE `login_failures` (
 	`email` text PRIMARY KEY NOT NULL,
 	`failures` integer NOT NULL,

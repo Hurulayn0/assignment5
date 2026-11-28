@@ -13,6 +13,9 @@ cleanup() {
 trap cleanup EXIT
 start() {
   docker run -d --name "$container" -p 127.0.0.1::8000 -v "$volume:/data" "$image" >/dev/null
+  uid=$(docker exec "$container" id -u)
+  [[ "$uid" -ne 0 ]]
+  echo "Container UID: $uid"
   base="http://$(docker port "$container" 8000/tcp)"
   for attempt in {1..40}; do
     if curl -fsS --max-time 2 "$base/readyz"; then return 0; fi
